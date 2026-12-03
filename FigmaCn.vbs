@@ -27,7 +27,7 @@ Set objConfig = objStartup.SpawnInstance_
 objConfig.ShowWindow = 0 
 Set objProcess = GetObject("winmgmts:\\.\root\cimv2:Win32_Process")
 
-strCommand = "cmd.exe /c """"" & exePath & """ -s """ & scriptPath & """ -p 8089 -q"""
+strCommand = "cmd.exe /c """"" & exePath & """ --mode socks5 -s """ & scriptPath & """ -p 8089 -q"""
 errReturn = objProcess.Create(strCommand, currentDir, objConfig, intProcessID)
 
 ' ==========================================
