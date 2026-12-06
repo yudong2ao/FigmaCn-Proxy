@@ -2,4 +2,6 @@ mitmdump.exe
 *.log
 *.p12
 *.zip
+*.tmp
+zh.json.etag
 __pycache__/
