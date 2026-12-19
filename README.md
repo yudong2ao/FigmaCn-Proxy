@@ -7,7 +7,11 @@
 经过多轮迭代，本项目彻底抛弃了“劫持并修改系统快捷方式参数”的传统做法，改用**透明代理/进程代理 + 本地词库直出**方案：
 1. **免参数防绕过**：配合 ProxyBridge 拦截 `Figma.exe` 的 `UDP 443`（QUIC）并把 TCP 转发至 `127.0.0.1:8089`，无论通过快捷方式、双击 `.fig` 文件还是软件内“升级重启”，都不会绕过代理。
 2. **本地直出与后台更新**：命中 `figma_app-*.min.en.json(.br)`（使用 `pretty_url` 兼容透明代理场景）时直接由本地 `zh.json` 内存直出，彻底摆脱 GitHub Pages 跨网段限速超时问题；后台线程每 12 小时及启动 5 秒后携带 `zh.json.etag` 检查更新（`304` 跳过，有更新校验 JSON 后原子替换）。
-3. **自动清理旧版目录**：启动脚本 `FigmaCn.vbs` 会在每次启动时自动清理多余的 `app-xxx` 旧版本文件夹，节省 C 盘空间。
+3. **动态上游与流式性能优化**：
+   - `FigmaCn.vbs` 将监听收紧为 `127.0.0.1:8089` 并启用 `--set connection_strategy=lazy`。
+   - `figma_zh_cn.py` 通过 `allow_hosts` 仅解密 `www.figma.com`（其余 CDN/S3/字体域名原生 TLS 透传），并在 `responseheaders` 中开启全流式转发（`stream = True` + `stream_large_bodies = "1m"`），消除响应体全量缓冲导致的 TTFB 延迟。
+   - 未命中请求与透传连接（`server_connect`）会自动探测本地上游代理 `127.0.0.1:10808`（2 秒缓存）：在线时经上游转发，离线或访问回环地址时自动直连。
+4. **自动清理旧版目录**：启动脚本 `FigmaCn.vbs` 会在每次启动时自动清理多余的 `app-xxx` 旧版本文件夹，节省 C 盘空间。
 
 ---
 
@@ -41,9 +45,18 @@
   2. 自动清理多余的 Figma 更新垃圾。
   3. 脚本执行完毕后**立即退出，实现 0 内存驻留**。
 
-### 💡 进阶使用：开机自启与关闭代理
+### 💡 进阶使用：开机自启、系统代理/TUN 共存与常见问题
 - **开机自启 (推荐)**：建议为 `FigmaCn.vbs` 创建一个快捷方式，并将其放入 Windows 的“启动”文件夹（`Win+R` 输入 `shell:startup`）。这样每次开机都会自动在后台备好翻译服务并顺手清理垃圾。
 - **手动关闭服务**：打开 Windows 任务管理器，结束 `mitmdump.exe` 进程，或者在命令提示符中执行：`taskkill /f /im mitmdump.exe`。
+- **与代理客户端系统代理 / TUN 模式共存（以 Throne / sing-box 为例）**：
+  当开启 Windows 系统代理（如 `127.0.0.1:10808`）时，Electron 内核的 `Figma.exe` 会直接连接 `127.0.0.1:10808`，而 ProxyBridge 默认不劫持 `Localhost` 回环流量，导致绕过 `mitmdump`。此时无需开启 `LocalhostViaProxy`，推荐在 Throne 中按以下方式分流（其他软件不经过 `mitmdump`，且与 `mitmdump` 动态上游天然无环路）：
+  1. 在 `Default` 分组新增本地 `HTTP` 节点（如 `Figma_Cn`）：地址 `127.0.0.1`，端口 `8089`，无需鉴权（**不要**设为当前活动主节点）。
+  2. 在当前路由配置（如 `Auto Web`）中保持 DNS 劫持规则（`hidns`）在最顶部第 `0` 条，在其后（第 `1` 条）新增规则：`process_name` 为 `Figma.exe`、`network` 为 `tcp`、`domain` 为 `www.figma.com`，出站指向 `Figma_Cn`。
+     - *说明*：限定 `tcp` 可避免在 TUN 模式下误吞 UDP DNS 查询，`UDP 443` 仍由 ProxyBridge 与 Throne 的 QUIC 拦截规则双重封禁；限定 `www.figma.com` 可让其余 CDN/S3 资源一跳直出。
+  3. **TUN 模式 DNS 提示**：若开启 TUN 后出现全机断网，请检查 `Direct DNS` 是否为 `localhost`（开启 `strict_route` 时易引发 DNS 死锁），建议改为 `223.5.5.5` 或 `119.29.29.29`。
+  4. **切换路由配置时**：若切换到其他路由配置（如 `All Proxy`、`Bypass China`），需同步添加上述 `FigmaCn` 规则；开启系统代理时需确保 `mitmdump`（`8089`）在运行。
+- **链路已通但重启仍显示英文（磁盘强缓存）**：
+  若此前曾绕过 `mitmdump` 下载过英文语言包，Chromium 会将其强缓存在 `%APPDATA%\Figma\DesktopProfile\v*\Cache` 中。可先按 `Ctrl + Shift + R` 硬刷新，或**完全退出 Figma 后仅删除该 `Cache` 目录**（勿盲目点击 `Reset Figma and Restart`，以免清除登录态和本地偏好）。
 
 ---
 

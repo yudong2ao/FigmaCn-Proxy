@@ -1,4 +1,7 @@
-from mitmproxy import http
+from mitmproxy import ctx, http
+from mitmproxy.connection import Server
+from mitmproxy.net.server_spec import ServerSpec
+from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 import json
 import os
 import re
@@ -17,11 +20,17 @@ LOCAL_JSON_PATH = os.path.join(BASE_DIR, "zh.json")
 ETAG_PATH = os.path.join(BASE_DIR, "zh.json.etag")
 LOCAL_PROXY_HOST = "127.0.0.1"
 LOCAL_PROXY_PORT = 10808
+UPSTREAM_CHECK_TTL_SEC = 2.0
 UPDATE_INTERVAL_SEC = 12 * 3600
 
 _cache_lock = threading.Lock()
 _zh_bytes: bytes | None = None
 _worker_started = False
+_proxy_state_lock = threading.Lock()
+_proxy_open_cached = False
+_proxy_checked_at = 0.0
+_UPSTREAM_SPEC = ServerSpec(("http", (LOCAL_PROXY_HOST, LOCAL_PROXY_PORT)))
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def _is_valid_zh_json(raw: bytes) -> bool:
@@ -51,10 +60,46 @@ def _load_local_cache() -> None:
 def _is_local_proxy_open() -> bool:
     """快速探测本地 10808 代理端口是否处于监听状态。"""
     try:
-        with socket.create_connection((LOCAL_PROXY_HOST, LOCAL_PROXY_PORT), timeout=0.5):
+        with socket.create_connection((LOCAL_PROXY_HOST, LOCAL_PROXY_PORT), timeout=0.3):
             return True
     except OSError:
         return False
+
+
+def _is_upstream_available() -> bool:
+    """带短暂缓存的本地代理可用性探测，避免每个请求都发起 TCP 探测。"""
+    global _proxy_open_cached, _proxy_checked_at
+    now = time.monotonic()
+    with _proxy_state_lock:
+        if now - _proxy_checked_at < UPSTREAM_CHECK_TTL_SEC:
+            return _proxy_open_cached
+    is_open = _is_local_proxy_open()
+    with _proxy_state_lock:
+        _proxy_open_cached = is_open
+        _proxy_checked_at = time.monotonic()
+    return is_open
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host.lower().strip("[]") in _LOOPBACK_HOSTS
+
+
+def _apply_dynamic_upstream_to_server(server: Server) -> None:
+    """为服务端连接（含跳过 TLS 解密的透传连接）动态选择 10808 上游或直连。"""
+    addr_host = str(server.address[0]) if server.address else ""
+    target_via = None if _is_loopback_host(addr_host) else (_UPSTREAM_SPEC if _is_upstream_available() else None)
+    if target_via != server.via and server.timestamp_start is None:
+        server.via = target_via
+
+
+def _apply_dynamic_upstream(flow: http.HTTPFlow) -> None:
+    """动态切换未命中请求的出口：10808 在线则走本地上游代理，离线或访问回环地址则直连。"""
+    host = (flow.request.pretty_host or "").lower()
+    target_via = None if _is_loopback_host(host) else (_UPSTREAM_SPEC if _is_upstream_available() else None)
+    if target_via != flow.server_conn.via:
+        if flow.server_conn.timestamp_start is not None:
+            flow.server_conn = Server(address=flow.server_conn.address)
+        flow.server_conn.via = target_via
 
 
 def _read_etag() -> str:
@@ -140,9 +185,21 @@ def load(loader) -> None:
         t.start()
 
 
+def running() -> None:
+    """收敛解密范围并开启大响应体流式转发，避免拖慢 Figma 静态资源加载。"""
+    ctx.options.allow_hosts = [r"^www\.figma\.com(:\d+)?$"]
+    ctx.options.stream_large_bodies = "1m"
+
+
+def server_connect(data: ServerConnectionHookData) -> None:
+    """在真正建连前为透传连接（如 static.figma.com / S3 等）也绑定 10808 动态上游。"""
+    _apply_dynamic_upstream_to_server(data.server)
+
+
 def request(flow: http.HTTPFlow) -> None:
     # 使用 pretty_url 兼容 ProxiFyre 等透明/SOCKS5 代理仅传目标 IP（如 Direct DNS 模式）的场景
     if not PATTERN.match(flow.request.pretty_url):
+        _apply_dynamic_upstream(flow)
         return
 
     cors_headers = {
@@ -174,6 +231,13 @@ def request(flow: http.HTTPFlow) -> None:
         b"",
         {"Location": TARGET_URL},
     )
+
+
+def responseheaders(flow: http.HTTPFlow) -> None:
+    """在响应头到达时立即剥离 Alt-Svc 并强制流式转发，消除全量内存缓冲导致的首字节延迟。"""
+    if flow.response is not None:
+        flow.response.headers.pop("alt-svc", None)
+        flow.response.stream = True
 
 
 def response(flow: http.HTTPFlow) -> None:
